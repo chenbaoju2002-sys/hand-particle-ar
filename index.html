@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Three.js + MediaPipe Hands 粒子互动 Demo</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #000;
+      font-family: sans-serif;
+    }
+    #canvas3d {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+    }
+    #video {
+      position: fixed;
+      inset: 0;
+      object-fit: cover;
+      transform: scaleX(-1); /* 镜像，像自拍 */
+      z-index: 0;
+    }
+    #tip {
+      position: fixed;
+      left: 10px;
+      bottom: 10px;
+      padding: 6px 10px;
+      background: rgba(0,0,0,0.5);
+      color: #fff;
+      font-size: 14px;
+      z-index: 2;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <!-- 摄像头画面 -->
+  <video id="video" autoplay playsinline muted></video>
+  <!-- Three.js 画布 -->
+  <canvas id="canvas3d"></canvas>
+  <div id="tip"></div>
+
+  <!-- Three.js -->
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+
+  <!-- 只保留 Hands，本次不再用 camera_utils -->
+  <script src="https://unpkg.com/@mediapipe/hands/hands.js"></script>
+
+  <script>
+    const videoElement = document.getElementById('video');
+    const canvas = document.getElementById('canvas3d');
+
+    // ========== 一、Three.js 场景 ==========
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+
+    const scene = new THREE.Scene();
+    scene.background = null;
+
+    const camera = new THREE.PerspectiveCamera(
+      60,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      1000
+    );
+    camera.position.z = 6;
+
+    const light = new THREE.DirectionalLight(0xffffff, 1);
+    light.position.set(1, 1, 1);
+    scene.add(light);
+
+    // ========== 二、粒子球 ==========
+    const COUNT = 16000;
+    const positions = new Float32Array(COUNT * 3);
+    const velocities = new Float32Array(COUNT * 3);
+
+    const radiusBase = 1.5;
+    let radiusScale = 1.0;
+    let targetScale = 1.0;
+
+    for (let i = 0; i < COUNT; i++) {
+      const u = Math.random();
+      const v = Math.random();
+      const theta = 2 * Math.PI * u;
+      const phi = Math.acos(2 * v - 1);
+      const r = radiusBase;
+
+      const x = r * Math.sin(phi) * Math.cos(theta);
+      const y = r * Math.sin(phi) * Math.sin(theta);
+      const z = r * Math.cos(phi);
+
+      positions[i * 3 + 0] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+
+      velocities[i * 3 + 0] = (Math.random() - 0.5) * 0.002;
+      velocities[i * 3 + 1] = (Math.random() - 0.5) * 0.002;
+      velocities[i * 3 + 2] = (Math.random() - 0.5) * 0.002;
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const material = new THREE.PointsMaterial({
+      size: 0.02,
+      color: 0x00ffff,
+      transparent: true,
+      opacity: 0.9,
+    });
+
+    const points = new THREE.Points(geometry, material);
+    scene.add(points);
+
+    function updateParticles(dt) {
+      const pos = geometry.attributes.position.array;
+      for (let i = 0; i < COUNT; i++) {
+        const ix = i * 3;
+
+        pos[ix + 0] += velocities[ix + 0] * dt;
+        pos[ix + 1] += velocities[ix + 1] * dt;
+        pos[ix + 2] += velocities[ix + 2] * dt;
+
+        const len = Math.sqrt(
+          pos[ix + 0] * pos[ix + 0] +
+          pos[ix + 1] * pos[ix + 1] +
+          pos[ix + 2] * pos[ix + 2]
+        ) || 1;
+
+        const desiredR = radiusBase * radiusScale;
+        const diff = desiredR - len;
+        const strength = 0.0005;
+
+        const ax = (pos[ix + 0] / len) * diff * strength;
+        const ay = (pos[ix + 1] / len) * diff * strength;
+        const az = (pos[ix + 2] / len) * diff * strength;
+
+        velocities[ix + 0] += ax;
+        velocities[ix + 1] += ay;
+        velocities[ix + 2] += az;
+
+        velocities[ix + 0] *= 0.995;
+        velocities[ix + 1] *= 0.995;
+        velocities[ix + 2] *= 0.995;
+      }
+
+      geometry.attributes.position.needsUpdate = true;
+    }
+
+    // ========== 三、MediaPipe Hands ==========
+    function getFingerState(landmarks) {
+      function isFingerOpen(tip, pip) {
+        return landmarks[tip].y < landmarks[pip].y;
+      }
+
+      const thumbTip = 4;
+      const thumbIp  = 3;
+      const indexOpen  = isFingerOpen(8, 5);
+      const middleOpen = isFingerOpen(12, 9);
+      const ringOpen   = isFingerOpen(16, 13);
+      const pinkyOpen  = isFingerOpen(20, 17);
+      const thumbOpen  = landmarks[thumbTip].x < landmarks[thumbIp].x;
+
+      const openCount = [
+        indexOpen, middleOpen, ringOpen, pinkyOpen, thumbOpen
+      ].filter(Boolean).length;
+
+      if (openCount >= 4) return 'open';
+      if (openCount <= 1) return 'fist';
+      return 'other';
+    }
+
+    function onResults(results) {
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        targetScale = 1.0;
+        return;
+      }
+      const landmarks = results.multiHandLandmarks[0];
+      const state = getFingerState(landmarks);
+
+      if (state === 'open') {
+        targetScale = 1.8;
+      } else if (state === 'fist') {
+        targetScale = 0.6;
+      } else {
+        targetScale = 1.0;
+      }
+    }
+
+    const hands = new Hands({
+      locateFile: (file) => `https://unpkg.com/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.6
+    });
+
+    hands.onResults(onResults);
+
+    // ========== 四、摄像头（用 getUserMedia，和 test.html 一样） ==========
+    let processing = false;
+
+    async function processVideoFrame() {
+      if (videoElement.readyState >= 2) { // 有画面
+        if (!processing) {
+          processing = true;
+          try {
+            await hands.send({ image: videoElement });
+          } catch (e) {
+            console.error(e);
+          }
+          processing = false;
+        }
+      }
+      requestAnimationFrame(processVideoFrame);
+    }
+
+    async function initCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        videoElement.srcObject = stream;
+        await videoElement.play();
+        requestAnimationFrame(processVideoFrame);
+      } catch (err) {
+        alert('Failed to acquire camera feed: ' + err.name + ': ' + err.message);
+        console.error(err);
+      }
+    }
+
+    // ========== 五、渲染循环 ==========
+    let lastTime = performance.now();
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const now = performance.now();
+      const dt = now - lastTime;
+      lastTime = now;
+
+      radiusScale += (targetScale - radiusScale) * 0.05;
+
+      updateParticles(dt);
+      points.rotation.y += 0.0005 * dt;
+
+      renderer.render(scene, camera);
+    }
+
+    function onWindowResize() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      renderer.setSize(w, h);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    window.addEventListener('resize', onWindowResize);
+
+    // ========== 六、启动 ==========
+    onWindowResize();
+    initCamera();
+    animate();
+  </script>
+</body>
+</html>
